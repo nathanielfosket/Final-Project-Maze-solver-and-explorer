@@ -4,7 +4,10 @@
 #include <array>
 #include <iomanip>
 #include <iostream>
+#include <queue>
+#include <stack>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace {
@@ -54,24 +57,60 @@ void printBoard(const std::vector<std::string>& rows) {
     }
 }
 
+std::string coordinateText(Coordinate location) {
+    return "(" + std::to_string(location.row) + "," +
+           std::to_string(location.column) + ")";
+}
+
+std::list<Coordinate> buildPath(
+    Coordinate start,
+    Coordinate goal,
+    const std::unordered_map<Coordinate, Coordinate, CoordinateHash>& previous) {
+    std::list<Coordinate> path;
+    for (Coordinate current = goal;; current = previous.at(current)) {
+        path.push_front(current);
+        if (current == start) {
+            break;
+        }
+    }
+    return path;
+}
+
+bool comesBefore(const MazeGraph::LocationInfo& left,
+                 const MazeGraph::LocationInfo& right) {
+    if (left.degree != right.degree) {
+        return left.degree > right.degree;
+    }
+    if (left.location.row != right.location.row) {
+        return left.location.row < right.location.row;
+    }
+    return left.location.column < right.location.column;
+}
+
 } // namespace
 
+std::size_t CoordinateHash::operator()(const Coordinate& coordinate) const noexcept {
+    const std::size_t rowHash = std::hash<int>{}(coordinate.row);
+    const std::size_t columnHash = std::hash<int>{}(coordinate.column);
+    return rowHash ^ (columnHash << 1);
+}
+
 Maze::Maze(std::vector<std::string> rows) : rows_(std::move(rows)) {
-    if (rows_.empty()) {
-        throw std::invalid_argument("A maze must contain at least one row.");
-    }
+    validate();
     locateEndpoints();
 }
 
 Maze Maze::sample() {
     return Maze({
-        "###########",
-        "#S#.......#",
-        "#.#.#####.#",
-        "#.#.....#.#",
-        "#.#####.#.#",
-        "#.......#G#",
-        "###########"
+        "###############",
+        "#S....#.......#",
+        "#.###.#.#####.#",
+        "#...#.#.....#.#",
+        "###.#.#####.#.#",
+        "#...#.....#.#G#",
+        "#.#########.#.#",
+        "#...........#.#",
+        "###############"
     });
 }
 
@@ -94,6 +133,10 @@ Coordinate Maze::goal() const {
     return goal_;
 }
 
+const std::vector<std::string>& Maze::rows() const {
+    return rows_;
+}
+
 void Maze::display() const {
     printBoard(rows_);
 }
@@ -106,34 +149,54 @@ void Maze::displayWithPath(const std::list<Coordinate>& path) const {
         }
         output[location.row][location.column] = '*';
     }
-
     printBoard(output);
 }
 
-const std::vector<std::string>& Maze::rows() const {
-    return rows_;
+void Maze::validate() const {
+    if (rows_.empty() || rows_[0].empty()) {
+        throw std::invalid_argument("The maze cannot be empty.");
+    }
+
+    const std::size_t expectedWidth = rows_[0].size();
+    const std::string validCharacters = "#.SG";
+    int startCount = 0;
+    int goalCount = 0;
+
+    for (const std::string& row : rows_) {
+        if (row.size() != expectedWidth) {
+            throw std::invalid_argument("Every maze row must have the same width.");
+        }
+
+        for (const char cell : row) {
+            if (validCharacters.find(cell) == std::string::npos) {
+                throw std::invalid_argument(
+                    "Maze cells may only contain #, ., S, or G.");
+            }
+            if (cell == 'S') {
+                ++startCount;
+            } else if (cell == 'G') {
+                ++goalCount;
+            }
+        }
+    }
+
+    if (startCount != 1 || goalCount != 1) {
+        throw std::invalid_argument(
+            "A maze must contain exactly one S and exactly one G.");
+    }
 }
 
 void Maze::locateEndpoints() {
-    bool foundStart = false;
-    bool foundGoal = false;
-
     for (int row = 0; row < static_cast<int>(rows_.size()); ++row) {
         for (int column = 0;
              column < static_cast<int>(rows_[row].size());
              ++column) {
             if (rows_[row][column] == 'S') {
                 start_ = {row, column};
-                foundStart = true;
             } else if (rows_[row][column] == 'G') {
                 goal_ = {row, column};
-                foundGoal = true;
             }
         }
-    }
-
-    if (!foundStart || !foundGoal) {
-        throw std::invalid_argument("A maze must contain S and G.");
     }
 }
 
@@ -175,16 +238,83 @@ std::size_t MazeGraph::vertexCount() const {
     return adjacency_.size();
 }
 
-bool VisitedHashTable::contains(Coordinate location) const {
-    return locations_.find(location) != locations_.end();
+std::vector<MazeGraph::LocationInfo> MazeGraph::sortedLocationsByDegree() const {
+    std::vector<LocationInfo> sorted;
+
+    // Insertion sort: highest-degree locations appear first.
+    for (const auto& entry : adjacency_) {
+        const LocationInfo candidate{entry.first, entry.second.size()};
+        auto insertPosition = sorted.begin();
+        while (insertPosition != sorted.end() &&
+               !comesBefore(candidate, *insertPosition)) {
+            ++insertPosition;
+        }
+        sorted.insert(insertPosition, candidate);
+    }
+    return sorted;
 }
 
-void VisitedHashTable::insert(Coordinate location) {
-    locations_.insert(location);
+VisitedHashTable::VisitedHashTable(std::size_t initialCapacity)
+    : table_(std::max<std::size_t>(8, initialCapacity)) {}
+
+std::size_t VisitedHashTable::indexFor(Coordinate location) const {
+    return CoordinateHash{}(location) % table_.size();
+}
+
+bool VisitedHashTable::contains(Coordinate location) const {
+    std::size_t index = indexFor(location);
+    for (std::size_t probes = 0; probes < table_.size(); ++probes) {
+        const Slot& slot = table_[index];
+        if (!slot.occupied) {
+            return false;
+        }
+        if (slot.location == location) {
+            return true;
+        }
+        index = (index + 1) % table_.size();
+    }
+    return false;
+}
+
+bool VisitedHashTable::insert(Coordinate location) {
+    if (contains(location)) {
+        return false;
+    }
+
+    if ((size_ + 1) * 10 >= table_.size() * 7) {
+        rehash(table_.size() * 2);
+    }
+
+    std::size_t index = indexFor(location);
+    while (table_[index].occupied) {
+        index = (index + 1) % table_.size();
+    }
+    table_[index] = {location, true};
+    ++size_;
+    return true;
+}
+
+void VisitedHashTable::clear() {
+    for (Slot& slot : table_) {
+        slot.occupied = false;
+    }
+    size_ = 0;
 }
 
 std::size_t VisitedHashTable::size() const {
-    return locations_.size();
+    return size_;
+}
+
+void VisitedHashTable::rehash(std::size_t newCapacity) {
+    std::vector<Slot> oldTable = std::move(table_);
+    table_.assign(std::max<std::size_t>(8, newCapacity), Slot{});
+    size_ = 0;
+
+    for (const Slot& slot : oldTable) {
+        if (slot.occupied) {
+            insert(slot.location);
+        }
+    }
 }
 
 void PathHistory::add(Coordinate location) {
@@ -199,9 +329,15 @@ std::size_t PathHistory::size() const {
     return locations_.size();
 }
 
-PathTree::PathTree(Coordinate rootLocation)
-    : root_(std::make_unique<Node>()), nodeCount_(1) {
+PathTree::PathTree(Coordinate rootLocation) {
+    reset(rootLocation);
+}
+
+void PathTree::reset(Coordinate rootLocation) {
+    root_ = std::make_unique<Node>();
     root_->location = rootLocation;
+    root_->parent = nullptr;
+    nodeCount_ = 1;
 }
 
 PathTree::Node& PathTree::root() {
@@ -209,8 +345,10 @@ PathTree::Node& PathTree::root() {
 }
 
 PathTree::Node& PathTree::addChild(Node& parent, Coordinate location) {
-    parent.children.push_back(std::make_unique<Node>());
-    parent.children.back()->location = location;
+    auto child = std::make_unique<Node>();
+    child->location = location;
+    child->parent = &parent;
+    parent.children.push_back(std::move(child));
     ++nodeCount_;
     return *parent.children.back();
 }
@@ -219,18 +357,49 @@ std::size_t PathTree::nodeCount() const {
     return nodeCount_;
 }
 
+void PathTree::print(std::ostream& output, std::size_t maximumNodes) const {
+    std::size_t printedNodes = 0;
+    printNode(*root_, output, 0, maximumNodes, printedNodes);
+    if (printedNodes >= maximumNodes && nodeCount_ > maximumNodes) {
+        output << "... tree output truncated after " << maximumNodes
+               << " nodes ...\n";
+    }
+}
+
+void PathTree::printNode(const Node& node,
+                         std::ostream& output,
+                         std::size_t depth,
+                         std::size_t maximumNodes,
+                         std::size_t& printedNodes) {
+    if (printedNodes >= maximumNodes) {
+        return;
+    }
+
+    output << std::string(depth * 2, ' ') << "- "
+           << coordinateText(node.location) << '\n';
+    ++printedNodes;
+
+    for (const std::unique_ptr<Node>& child : node.children) {
+        printNode(*child, output, depth + 1, maximumNodes, printedNodes);
+    }
+}
+
 SearchResult MazeSearch::breadthFirst(const MazeGraph& graph,
                                       Coordinate start,
-                                      Coordinate goal) const {
+                                      Coordinate goal,
+                                      PathTree& searchTree) const {
     SearchResult result;
     std::queue<Coordinate> pending;
     VisitedHashTable visited;
     std::unordered_map<Coordinate, Coordinate, CoordinateHash> previous;
+    std::unordered_map<Coordinate, PathTree::Node*, CoordinateHash> treeNodes;
 
     pending.push(start);
     visited.insert(start);
+    treeNodes[start] = &searchTree.root();
 
     while (!pending.empty()) {
+        result.maximumPending = std::max(result.maximumPending, pending.size());
         const Coordinate current = pending.front();
         pending.pop();
         ++result.exploredCount;
@@ -246,36 +415,37 @@ SearchResult MazeSearch::breadthFirst(const MazeGraph& graph,
             }
             visited.insert(neighbor);
             previous[neighbor] = current;
+            PathTree::Node& child = searchTree.addChild(
+                *treeNodes.at(current), neighbor);
+            treeNodes[neighbor] = &child;
             pending.push(neighbor);
         }
     }
 
-    if (!result.found) {
-        return result;
+    result.visitedCount = visited.size();
+    result.treeNodeCount = searchTree.nodeCount();
+    if (result.found) {
+        result.path = buildPath(start, goal, previous);
     }
-
-    for (Coordinate current = goal;; current = previous.at(current)) {
-        result.path.push_front(current);
-        if (current == start) {
-            break;
-        }
-    }
-
     return result;
 }
 
 SearchResult MazeSearch::depthFirst(const MazeGraph& graph,
                                     Coordinate start,
-                                    Coordinate goal) const {
+                                    Coordinate goal,
+                                    PathTree& searchTree) const {
     SearchResult result;
     std::stack<Coordinate> pending;
     VisitedHashTable visited;
     std::unordered_map<Coordinate, Coordinate, CoordinateHash> previous;
+    std::unordered_map<Coordinate, PathTree::Node*, CoordinateHash> treeNodes;
 
     pending.push(start);
     visited.insert(start);
+    treeNodes[start] = &searchTree.root();
 
     while (!pending.empty()) {
+        result.maximumPending = std::max(result.maximumPending, pending.size());
         const Coordinate current = pending.top();
         pending.pop();
         ++result.exploredCount;
@@ -291,21 +461,18 @@ SearchResult MazeSearch::depthFirst(const MazeGraph& graph,
             }
             visited.insert(neighbor);
             previous[neighbor] = current;
+            PathTree::Node& child = searchTree.addChild(
+                *treeNodes.at(current), neighbor);
+            treeNodes[neighbor] = &child;
             pending.push(neighbor);
         }
     }
 
-    if (!result.found) {
-        return result;
+    result.visitedCount = visited.size();
+    result.treeNodeCount = searchTree.nodeCount();
+    if (result.found) {
+        result.path = buildPath(start, goal, previous);
     }
-
-    for (Coordinate current = goal;; current = previous.at(current)) {
-        result.path.push_front(current);
-        if (current == start) {
-            break;
-        }
-    }
-
     return result;
 }
 
@@ -313,6 +480,13 @@ MazeExplorer::MazeExplorer(Maze maze)
     : maze_(std::move(maze)),
       graph_(maze_),
       searchTree_(maze_.start()) {}
+
+void MazeExplorer::loadMaze(Maze maze) {
+    maze_ = std::move(maze);
+    graph_ = MazeGraph(maze_);
+    routeHistory_.clear();
+    searchTree_.reset(maze_.start());
+}
 
 void MazeExplorer::showBoard() const {
     maze_.display();
@@ -322,10 +496,43 @@ void MazeExplorer::showPath(const std::list<Coordinate>& path) const {
     maze_.displayWithPath(path);
 }
 
+void MazeExplorer::showSearchTree(std::size_t maximumNodes) const {
+    std::cout << "\n--- SEARCH TREE ---\n";
+    searchTree_.print(std::cout, maximumNodes);
+}
+
+void MazeExplorer::showSortedLocations(std::size_t limit) const {
+    const std::vector<MazeGraph::LocationInfo> locations =
+        graph_.sortedLocationsByDegree();
+    const std::size_t amount = std::min(limit, locations.size());
+
+    std::cout << "\n--- MOST CONNECTED LOCATIONS ---\n";
+    std::cout << "Sorted with insertion sort by number of open neighbors.\n";
+    for (std::size_t index = 0; index < amount; ++index) {
+        const auto& location = locations[index];
+        std::cout << std::setw(2) << index + 1 << ". "
+                  << coordinateText(location.location) << " - "
+                  << location.degree << " connections\n";
+    }
+}
+
+void MazeExplorer::showLiveData(const SearchResult& result,
+                                const std::string& algorithm) const {
+    std::cout << "\n--- LIVE DATA STRUCTURES ---\n";
+    std::cout << "Algorithm: " << algorithm << '\n';
+    std::cout << "List route entries: " << result.path.size() << '\n';
+    std::cout << "Stack/queue maximum pending: " << result.maximumPending << '\n';
+    std::cout << "Hash table visited locations: " << result.visitedCount << '\n';
+    std::cout << "Tree nodes created: " << result.treeNodeCount << '\n';
+    std::cout << "Graph walkable locations: " << graph_.vertexCount() << '\n';
+    std::cout << "Route history entries: " << routeHistory_.size() << '\n';
+}
+
 SearchResult MazeExplorer::solveWithBreadthFirstSearch() {
-    SearchResult result = MazeSearch{}.breadthFirst(
-        graph_, maze_.start(), maze_.goal());
+    searchTree_.reset(maze_.start());
     routeHistory_.clear();
+    SearchResult result = MazeSearch{}.breadthFirst(
+        graph_, maze_.start(), maze_.goal(), searchTree_);
     for (const Coordinate location : result.path) {
         routeHistory_.add(location);
     }
@@ -333,9 +540,10 @@ SearchResult MazeExplorer::solveWithBreadthFirstSearch() {
 }
 
 SearchResult MazeExplorer::solveWithDepthFirstSearch() {
-    SearchResult result = MazeSearch{}.depthFirst(
-        graph_, maze_.start(), maze_.goal());
+    searchTree_.reset(maze_.start());
     routeHistory_.clear();
+    SearchResult result = MazeSearch{}.depthFirst(
+        graph_, maze_.start(), maze_.goal(), searchTree_);
     for (const Coordinate location : result.path) {
         routeHistory_.add(location);
     }
